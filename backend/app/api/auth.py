@@ -5,13 +5,19 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.models.user import User
-from app.core.security import hash_password
+from app.core.security import (
+    hash_password,
+    verify_password,
+    create_access_token
+)
 from app.schemas.user import UserCreate, UserResponse
+from app.schemas.auth import LoginRequest, TokenResponse
 
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
+# User registration
 @router.post(
     "/register",
     response_model=UserResponse,
@@ -42,3 +48,44 @@ def register_user(
         )
 
     return new_user
+
+
+# User login
+@router.post(
+    "/login",
+    response_model=TokenResponse
+)
+def login_user(
+    login_data: LoginRequest,
+    db: Session = Depends(get_db)
+):
+    email = str(login_data.email).strip().lower()
+
+    user = db.query(User).filter(
+        User.email == email
+    ).first()
+
+    if user is None or not verify_password(
+        login_data.password,
+        user.password_hash
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account is inactive."
+        )
+
+    access_token = create_access_token(
+        subject=str(user.id)
+    )
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer"
+    }
