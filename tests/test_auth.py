@@ -1,16 +1,20 @@
 
 import pytest
+import uuid
+import jwt
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+from datetime import datetime, timedelta, timezone
+
 
 from app.main import app
 from app.db.base import Base
 from app.db.session import get_db
 from app.models.user import User
-
+from app.core.config import settings
 
 @pytest.fixture
 def client():
@@ -153,3 +157,118 @@ def test_profile_with_invalid_token(client):
     )
 
     assert response.status_code == 401
+
+
+def test_expired_token(client):
+    now = datetime.now(timezone.utc)
+
+    expired_payload = {
+        "sub": str(uuid.uuid4()),
+        "iat": now - timedelta(hours=2),
+        "exp": now - timedelta(hours=1),
+        "type": "access"
+    }
+
+    expired_token = jwt.encode(
+        expired_payload,
+        settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm
+    )
+
+    response = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {expired_token}"}
+    )
+
+    assert response.status_code == 401
+
+
+def test_tampered_token(client):
+    client.post(
+        "/auth/register",
+        json={
+            "email": "tamper@example.com",
+            "password": "StrongPassword123!"
+        }
+    )
+
+    login = client.post(
+        "/auth/login",
+        json={
+            "email": "tamper@example.com",
+            "password": "StrongPassword123!"
+        }
+    )
+
+    token = login.json()["access_token"]
+
+    # Change part of the token's signature.
+    parts = token.split(".")
+    parts[2] = ("A" if parts[2][0] != "A" else "B") + parts[2][1:]
+    tampered_token = ".".join(parts)
+
+    response = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {tampered_token}"}
+    )
+
+    assert response.status_code == 401
+
+
+def test_user_profile_isolation(client):
+    # Register two different users.
+    client.post(
+        "/auth/register",
+        json={
+            "email": "user1@example.com",
+            "password": "StrongPassword123!"
+        }
+    )
+
+    client.post(
+        "/auth/register",
+        json={
+            "email": "user2@example.com",
+            "password": "StrongPassword123!"
+        }
+    )
+
+    # Log in as both users.
+    login1 = client.post(
+        "/auth/login",
+        json={
+            "email": "user1@example.com",
+            "password": "StrongPassword123!"
+        }
+    )
+
+    login2 = client.post(
+        "/auth/login",
+        json={
+            "email": "user2@example.com",
+            "password": "StrongPassword123!"
+        }
+    )
+
+    token1 = login1.json()["access_token"]
+    token2 = login2.json()["access_token"]
+
+    # Request each user's own profile.
+    response1 = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token1}"}
+    )
+
+    response2 = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token2}"}
+    )
+
+    assert response1.status_code == 200
+    assert response2.status_code == 200
+
+    assert response1.json()["email"] == "user1@example.com"
+    assert response2.json()["email"] == "user2@example.com"
+
+    assert response1.json()["id"] != response2.json()["id"]
+
