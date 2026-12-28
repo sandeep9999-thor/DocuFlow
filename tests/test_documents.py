@@ -12,6 +12,7 @@ from app.db.base import Base
 from app.db.session import get_db
 from app.models.document import Document
 from app.models.user import User
+from app.services import storage
 
 
 @pytest.fixture
@@ -75,7 +76,7 @@ def create_test_document(session_factory, owner_id):
         document = Document(
             owner_id=uuid.UUID(owner_id),
             original_filename="test.pdf",
-            storage_key=f"test/{uuid.uuid4()}.pdf",
+            storage_key=f"{uuid.uuid4()}.pdf",
             content_type="application/pdf",
             size_bytes=1024,
         )
@@ -222,3 +223,208 @@ def test_user_can_delete_own_document(test_environment):
 
         assert document is None
 
+def test_user_can_upload_valid_pdf(test_environment, tmp_path, monkeypatch):
+    client, session_factory = test_environment
+
+    monkeypatch.setattr(storage, "STORAGE_DIR", tmp_path)
+
+    token = register_and_login(client, "upload@example.com")
+
+    pdf_content = b"%PDF-1.4\nSample PDF content"
+
+    response = client.post(
+        "/documents/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        files={
+            "file": ("sample.pdf", pdf_content, "application/pdf")
+        },
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data["original_filename"] == "sample.pdf"
+    assert data["content_type"] == "application/pdf"
+    assert data["size_bytes"] == len(pdf_content)
+    assert data["status"] == "uploaded"
+
+    # Verify that the file was actually stored.
+    with session_factory() as db:
+        document = db.query(Document).filter(
+            Document.id == uuid.UUID(data["id"])
+        ).first()
+
+        assert document is not None
+        assert (tmp_path / document.storage_key).exists()
+
+
+def test_upload_rejects_non_pdf_extension(
+    test_environment, tmp_path, monkeypatch
+):
+    client, _ = test_environment
+
+    monkeypatch.setattr(storage, "STORAGE_DIR", tmp_path)
+
+    token = register_and_login(client, "wrongextension@example.com")
+
+    response = client.post(
+        "/documents/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        files={
+            "file": ("sample.txt", b"Some text", "text/plain")
+        },
+    )
+
+    assert response.status_code == 400
+
+
+def test_upload_rejects_invalid_pdf_content(
+    test_environment, tmp_path, monkeypatch
+):
+    client, _ = test_environment
+
+    monkeypatch.setattr(storage, "STORAGE_DIR", tmp_path)
+
+    token = register_and_login(client, "invalidpdf@example.com")
+
+    response = client.post(
+        "/documents/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        files={
+            "file": ("fake.pdf", b"This is not a PDF", "application/pdf")
+        },
+    )
+
+    assert response.status_code == 400
+
+    # Invalid uploads must not leave files behind.
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_upload_rejects_oversized_pdf(
+    test_environment, tmp_path, monkeypatch
+):
+    client, _ = test_environment
+
+    monkeypatch.setattr(storage, "STORAGE_DIR", tmp_path)
+    monkeypatch.setattr(storage, "MAX_FILE_SIZE", 10)
+
+    token = register_and_login(client, "largefile@example.com")
+
+    pdf_content = b"%PDF-1.4\n" + b"x" * 20
+
+    response = client.post(
+        "/documents/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        files={
+            "file": ("large.pdf", pdf_content, "application/pdf")
+        },
+    )
+
+    assert response.status_code == 413
+
+    # Oversized uploads must not leave files behind.
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_upload_requires_authentication(test_environment):
+    client, _ = test_environment
+
+    response = client.post(
+        "/documents/upload",
+        files={
+            "file": ("sample.pdf", b"%PDF-1.4\nSample", "application/pdf")
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_user_cannot_access_another_users_uploaded_document(
+    test_environment, tmp_path, monkeypatch
+):
+    client, _ = test_environment
+
+    monkeypatch.setattr(storage, "STORAGE_DIR", tmp_path)
+
+    token_a = register_and_login(client, "uploadera@example.com")
+    token_b = register_and_login(client, "uploaderb@example.com")
+
+    upload_response = client.post(
+        "/documents/upload",
+        headers={"Authorization": f"Bearer {token_b}"},
+        files={
+            "file": ("private.pdf", b"%PDF-1.4\nPrivate content", "application/pdf")
+        },
+    )
+
+    assert upload_response.status_code == 201
+
+    document_id = upload_response.json()["id"]
+
+    response = client.get(
+        f"/documents/{document_id}",
+        headers={"Authorization": f"Bearer {token_a}"},
+    )
+
+    assert response.status_code == 404
+    
+
+
+def test_user_can_delete_uploaded_pdf(
+    test_environment, tmp_path, monkeypatch
+):
+    client, session_factory = test_environment
+
+    monkeypatch.setattr(storage, "STORAGE_DIR", tmp_path)
+
+    token = register_and_login(client, "physicaldelete@example.com")
+
+    # Upload a PDF.
+    upload_response = client.post(
+        "/documents/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        files={
+            "file": (
+                "delete-me.pdf",
+                b"%PDF-1.4\nSample PDF content",
+                "application/pdf",
+            )
+        },
+    )
+
+    assert upload_response.status_code == 201
+
+    document_id = upload_response.json()["id"]
+
+    # Retrieve the internal storage key.
+    with session_factory() as db:
+        document = db.query(Document).filter(
+            Document.id == uuid.UUID(document_id)
+        ).first()
+
+        storage_key = document.storage_key
+
+    stored_file = tmp_path / storage_key
+
+    assert stored_file.exists()
+
+    # Delete the document through the API.
+    delete_response = client.delete(
+        f"/documents/{document_id}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert delete_response.status_code == 204
+
+    # Verify physical file deletion.
+    assert not stored_file.exists()
+
+    # Verify database record deletion.
+    with session_factory() as db:
+        document = db.query(Document).filter(
+            Document.id == uuid.UUID(document_id)
+        ).first()
+
+        assert document is None

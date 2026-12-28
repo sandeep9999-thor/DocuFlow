@@ -21,7 +21,7 @@ class Document(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "status IN ('uploaded', 'processing', 'ready', 'failed')",
+            "status IN ('uploaded', 'processing', 'ready', 'failed', 'deleting')",
             name="check_document_status"
         ),
     )
