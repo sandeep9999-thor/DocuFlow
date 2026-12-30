@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.models.document import Document
 from sqlalchemy import update
+from app.models.processing_job import ProcessingJob
 
 
 def create_document(
@@ -15,6 +16,7 @@ def create_document(
     content_type: str,
     size_bytes: int,
 ) -> Document:
+
     document = Document(
         owner_id=owner_id,
         original_filename=original_filename,
@@ -23,11 +25,30 @@ def create_document(
         size_bytes=size_bytes,
     )
 
-    db.add(document)
-    db.commit()
-    db.refresh(document)
+    try:
+        # Add the document first.
+        db.add(document)
+        db.flush()
 
-    return document
+        # Create its processing job using the generated document ID.
+        job = ProcessingJob(
+            document_id=document.id,
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        )
+
+        db.add(job)
+
+        # Save both records together.
+        db.commit()
+        db.refresh(document)
+
+        return document
+
+    except Exception:
+        db.rollback()
+        raise
 
 
 def get_user_documents(db, owner_id):

@@ -15,6 +15,9 @@ from app.models.user import User
 from app.services import storage
 from app.api import documents as documents_api
 from app.repositories.document import claim_document_for_deletion
+from app.models.processing_job import ProcessingJob
+from sqlalchemy.exc import SQLAlchemyError
+from app.repositories import document as document_repository
 
 @pytest.fixture
 def test_environment():
@@ -258,7 +261,16 @@ def test_user_can_upload_valid_pdf(test_environment, tmp_path, monkeypatch):
 
         assert document is not None
         assert (tmp_path / document.storage_key).exists()
+        
+        # Verify that exactly one processing job was created.
+        jobs = db.query(ProcessingJob).filter(
+            ProcessingJob.document_id == document.id
+        ).all()
 
+        assert len(jobs) == 1
+        assert jobs[0].status == "queued"
+        assert jobs[0].attempts == 0
+        assert jobs[0].max_attempts == 3
 
 def test_upload_rejects_non_pdf_extension(
     test_environment, tmp_path, monkeypatch
@@ -627,3 +639,46 @@ def test_document_deletion_can_only_be_claimed_once(test_environment):
 
     assert first_claim is True
     assert second_claim is False
+    
+def test_document_creation_rolls_back_if_job_creation_fails(
+    test_environment, monkeypatch
+):
+    client, session_factory = test_environment
+
+    # Create a user.
+    register_and_login(client, "rollback@example.com")
+
+    with session_factory() as db:
+        user = db.query(User).filter(
+            User.email == "rollback@example.com"
+        ).first()
+
+        assert user is not None
+
+        # Simulate a processing-job creation failure.
+        def simulate_job_failure(*args, **kwargs):
+            raise SQLAlchemyError("Simulated job creation failure.")
+
+        monkeypatch.setattr(
+            document_repository,
+            "ProcessingJob",
+            simulate_job_failure,
+        )
+
+        # Document creation should fail and roll back.
+        with pytest.raises(SQLAlchemyError):
+            document_repository.create_document(
+                db=db,
+                owner_id=user.id,
+                original_filename="rollback.pdf",
+                storage_key=f"{uuid.uuid4()}.pdf",
+                content_type="application/pdf",
+                size_bytes=1024,
+            )
+
+        # Confirm that no document was left in the database.
+        document_count = db.query(Document).filter(
+            Document.owner_id == user.id
+        ).count()
+
+        assert document_count == 0
