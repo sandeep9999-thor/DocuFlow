@@ -22,6 +22,7 @@ from app.repositories.document import (
     get_user_documents,
     get_user_document,
     delete_user_document,
+    claim_document_for_deletion,
 )
 from app.schemas.document import DocumentResponse
 from app.services.storage import save_pdf, delete_pdf
@@ -108,81 +109,64 @@ def read_document(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    document = get_user_document(
-        db,
-        document_id,
-        current_user.id,
-    )
+    document = get_user_document(db, document_id, current_user.id)
 
     if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    if document.status == "deleting":
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found.",
+            status_code=409,
+            detail="Document is currently being deleted.",
         )
 
     return document
 
 
-@router.delete(
-    "/{document_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-)
+@router.delete("/{document_id}", status_code=204)
 def remove_document(
     document_id: uuid.UUID,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    document = get_user_document(
-        db,
-        document_id,
-        current_user.id,
-    )
+    document = get_user_document(db, document_id, current_user.id)
 
     if document is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found.",
-        )
+        raise HTTPException(status_code=404, detail="Document not found.")
 
-    # Stage 1: Mark the document as deleting.
-    try:
-        document.status = "deleting"
-        db.commit()
+    if document.status != "deleting":
+        try:
+            claimed = claim_document_for_deletion(
+                db, document_id, current_user.id
+            )
+        except SQLAlchemyError:
+            db.rollback()
+            raise HTTPException(
+                status_code=500,
+                detail="Could not prepare document deletion.",
+            )
 
-    except SQLAlchemyError:
-        db.rollback()
+        if not claimed:
+            raise HTTPException(
+                status_code=409,
+                detail="Document is already being deleted.",
+            )
 
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Could not prepare document deletion.",
-        )
-
-    # Stage 2: Delete the physical PDF.
     try:
         delete_pdf(document.storage_key)
-
     except (OSError, ValueError):
-        # Keep the database record in "deleting" state.
-        # A later retry can attempt the deletion again.
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=500,
             detail="Could not delete the stored PDF. Please retry.",
         )
 
-    # Stage 3: Delete the database record.
     try:
         delete_user_document(db, document)
-
     except SQLAlchemyError:
         db.rollback()
-
-        # The record remains in "deleting" state.
-        # A retry can safely continue because missing files
-        # are treated as already deleted by delete_pdf().
-
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            status_code=500,
             detail="The PDF was deleted, but its database record could not be removed. Please retry.",
         )
 
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return Response(status_code=204)

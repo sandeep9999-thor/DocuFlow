@@ -13,7 +13,8 @@ from app.db.session import get_db
 from app.models.document import Document
 from app.models.user import User
 from app.services import storage
-
+from app.api import documents as documents_api
+from app.repositories.document import claim_document_for_deletion
 
 @pytest.fixture
 def test_environment():
@@ -428,3 +429,201 @@ def test_user_can_delete_uploaded_pdf(
         ).first()
 
         assert document is None
+
+
+def test_user_can_retry_delete_after_storage_failure(
+    test_environment, tmp_path, monkeypatch
+):
+    client, session_factory = test_environment
+
+    monkeypatch.setattr(storage, "STORAGE_DIR", tmp_path)
+
+    token = register_and_login(client, "retrydelete@example.com")
+
+    # 1. Upload a PDF.
+    upload_response = client.post(
+        "/documents/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        files={
+            "file": (
+                "retry-me.pdf",
+                b"%PDF-1.4\nSample PDF content",
+                "application/pdf",
+            )
+        },
+    )
+
+    assert upload_response.status_code == 201
+
+    document_id = upload_response.json()["id"]
+
+    # 2. Retrieve its storage information.
+    with session_factory() as db:
+        document = db.query(Document).filter(
+            Document.id == uuid.UUID(document_id)
+        ).first()
+
+        storage_key = document.storage_key
+
+    stored_file = tmp_path / storage_key
+
+    assert stored_file.exists()
+
+    # 3. Simulate a storage deletion failure.
+    def simulate_storage_failure(storage_key):
+        raise PermissionError("Simulated file deletion failure.")
+
+    monkeypatch.setattr(
+        documents_api,
+        "delete_pdf",
+        simulate_storage_failure,
+    )
+
+    first_delete = client.delete(
+        f"/documents/{document_id}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert first_delete.status_code == 500
+
+    # 4. Verify that the database record remains.
+    with session_factory() as db:
+        document = db.query(Document).filter(
+            Document.id == uuid.UUID(document_id)
+        ).first()
+
+        assert document is not None
+        assert document.status == "deleting"
+
+    # The physical PDF must still exist.
+    assert stored_file.exists()
+
+    # 5. Restore the real deletion function.
+    monkeypatch.setattr(
+        documents_api,
+        "delete_pdf",
+        storage.delete_pdf,
+    )
+
+    # 6. Retry deletion.
+    second_delete = client.delete(
+        f"/documents/{document_id}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert second_delete.status_code == 204
+
+    # 7. Verify complete deletion.
+    assert not stored_file.exists()
+
+    with session_factory() as db:
+        document = db.query(Document).filter(
+            Document.id == uuid.UUID(document_id)
+        ).first()
+
+        assert document is None
+
+def test_document_being_deleted_is_hidden_from_list(
+    test_environment,
+):
+    client, session_factory = test_environment
+    token = register_and_login(client, "hidden@example.com")
+
+    upload_response = client.post(
+        "/documents/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        files={
+            "file": (
+                "hidden.pdf",
+                b"%PDF-1.4\nSample PDF content",
+                "application/pdf",
+            )
+        },
+    )
+    assert upload_response.status_code == 201
+    document_id = upload_response.json()["id"]
+
+    with session_factory() as db:
+        document = db.query(Document).filter(
+            Document.id == uuid.UUID(document_id)
+        ).first()
+        document.status = "deleting"
+        db.commit()
+
+    response = client.get(
+        "/documents/",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    assert all(item["id"] != document_id for item in response.json())
+    
+def test_document_being_deleted_cannot_be_read(
+    test_environment,
+):
+    client, session_factory = test_environment
+    token = register_and_login(client, "unreadable@example.com")
+
+    upload_response = client.post(
+        "/documents/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        files={
+            "file": (
+                "unreadable.pdf",
+                b"%PDF-1.4\nSample PDF content",
+                "application/pdf",
+            )
+        },
+    )
+    assert upload_response.status_code == 201
+    document_id = upload_response.json()["id"]
+
+    with session_factory() as db:
+        document = db.query(Document).filter(
+            Document.id == uuid.UUID(document_id)
+        ).first()
+        document.status = "deleting"
+        db.commit()
+
+    response = client.get(
+        f"/documents/{document_id}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        "Document is currently being deleted."
+    )
+def test_document_deletion_can_only_be_claimed_once(test_environment):
+    client, session_factory = test_environment
+    token = register_and_login(client, "claimonce@example.com")
+
+    upload_response = client.post(
+        "/documents/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        files={
+            "file": (
+                "claim.pdf",
+                b"%PDF-1.4\nSample PDF content",
+                "application/pdf",
+            )
+        },
+    )
+    assert upload_response.status_code == 201
+    document_id = uuid.UUID(upload_response.json()["id"])
+
+    with session_factory() as db:
+        document = db.query(Document).filter(
+            Document.id == document_id
+        ).first()
+        owner_id = document.owner_id
+
+        first_claim = claim_document_for_deletion(
+            db, document_id, owner_id
+        )
+        second_claim = claim_document_for_deletion(
+            db, document_id, owner_id
+        )
+
+    assert first_claim is True
+    assert second_claim is False

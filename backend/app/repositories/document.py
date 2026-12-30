@@ -4,6 +4,7 @@ import uuid
 from sqlalchemy.orm import Session
 
 from app.models.document import Document
+from sqlalchemy import update
 
 
 def create_document(
@@ -29,13 +30,13 @@ def create_document(
     return document
 
 
-def get_user_documents(
-    db: Session,
-    owner_id: uuid.UUID,
-) -> list[Document]:
+def get_user_documents(db, owner_id):
     return (
         db.query(Document)
-        .filter(Document.owner_id == owner_id)
+        .filter(
+            Document.owner_id == owner_id,
+            Document.status != "deleting",
+        )
         .order_by(Document.created_at.desc())
         .all()
     )
@@ -62,3 +63,16 @@ def delete_user_document(
 ) -> None:
     db.delete(document)
     db.commit()
+
+def claim_document_for_deletion(db, document_id, owner_id):
+    result = db.execute(
+        update(Document)
+        .where(
+            Document.id == document_id,
+            Document.owner_id == owner_id,
+            Document.status != "deleting",
+        )
+        .values(status="deleting")
+    )
+    db.commit()
+    return result.rowcount == 1
