@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+from datetime import datetime, timedelta, timezone
 
 from app.main import app
 from app.db.base import Base
@@ -18,6 +19,12 @@ from app.repositories.document import claim_document_for_deletion
 from app.models.processing_job import ProcessingJob
 from sqlalchemy.exc import SQLAlchemyError
 from app.repositories import document as document_repository
+from app.repositories.processing_job import (
+    claim_next_job,
+    recover_expired_jobs,
+    complete_job,
+    fail_job,
+)
 
 @pytest.fixture
 def test_environment():
@@ -178,7 +185,7 @@ def test_document_list_requires_authentication(test_environment):
     response = client.get("/documents/")
 
     assert response.status_code == 401
-    
+
 
 def test_user_can_read_own_document(test_environment):
     client, session_factory = test_environment
@@ -261,7 +268,7 @@ def test_user_can_upload_valid_pdf(test_environment, tmp_path, monkeypatch):
 
         assert document is not None
         assert (tmp_path / document.storage_key).exists()
-        
+
         # Verify that exactly one processing job was created.
         jobs = db.query(ProcessingJob).filter(
             ProcessingJob.document_id == document.id
@@ -382,7 +389,7 @@ def test_user_cannot_access_another_users_uploaded_document(
     )
 
     assert response.status_code == 404
-    
+
 
 
 def test_user_can_delete_uploaded_pdf(
@@ -569,7 +576,7 @@ def test_document_being_deleted_is_hidden_from_list(
 
     assert response.status_code == 200
     assert all(item["id"] != document_id for item in response.json())
-    
+
 def test_document_being_deleted_cannot_be_read(
     test_environment,
 ):
@@ -639,7 +646,7 @@ def test_document_deletion_can_only_be_claimed_once(test_environment):
 
     assert first_claim is True
     assert second_claim is False
-    
+
 def test_document_creation_rolls_back_if_job_creation_fails(
     test_environment, monkeypatch
 ):
@@ -682,3 +689,527 @@ def test_document_creation_rolls_back_if_job_creation_fails(
         ).count()
 
         assert document_count == 0
+
+def test_worker_can_claim_queued_job(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "worker@example.com")
+
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        job = ProcessingJob(
+            document_id=uuid.UUID(document_id),
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        )
+        db.add(job)
+        db.commit()
+
+        claimed_job = claim_next_job(db)
+
+        assert claimed_job is not None
+        assert claimed_job.status == "processing"
+        assert claimed_job.attempts == 1
+        assert claimed_job.locked_until is not None
+
+        document = db.query(Document).filter(
+            Document.id == uuid.UUID(document_id)
+        ).first()
+
+        assert document.status == "processing"
+
+def test_active_job_cannot_be_claimed_twice(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "worker2@example.com")
+
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        db.add(ProcessingJob(
+            document_id=uuid.UUID(document_id),
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        ))
+        db.commit()
+
+        first_claim = claim_next_job(db)
+        second_claim = claim_next_job(db)
+
+        assert first_claim is not None
+        assert second_claim is None
+
+def test_expired_job_lease_allows_reclaiming(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "worker3@example.com")
+
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        job = ProcessingJob(
+            document_id=uuid.UUID(document_id),
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        )
+        db.add(job)
+        db.commit()
+
+        first_claim = claim_next_job(db)
+
+        assert first_claim is not None
+        assert first_claim.attempts == 1
+
+        # Simulate the worker crashing and its lease expiring.
+        job.locked_until = (
+            datetime.now(timezone.utc) - timedelta(seconds=10)
+        )
+        db.commit()
+
+        second_claim = claim_next_job(db)
+
+        assert second_claim is not None
+        assert second_claim.id == job.id
+        assert second_claim.attempts == 2
+        assert second_claim.status == "processing"
+
+
+def test_expired_job_is_requeued_when_attempts_remain(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "requeue@example.com")
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        document = db.get(Document, uuid.UUID(document_id))
+
+        job = ProcessingJob(
+            document_id=document.id,
+            status="processing",
+            attempts=1,
+            max_attempts=3,
+            locked_until=datetime.now(timezone.utc) - timedelta(minutes=5),
+        )
+        document.status = "processing"
+        db.add(job)
+        db.commit()
+
+        recovered = recover_expired_jobs(db)
+
+        db.refresh(job)
+        db.refresh(document)
+
+        assert recovered == 1
+        assert job.status == "queued"
+        assert job.locked_until is None
+        assert document.status == "processing"
+
+
+def test_expired_job_fails_after_max_attempts(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "finalfailure@example.com")
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        document = db.get(Document, uuid.UUID(document_id))
+
+        job = ProcessingJob(
+            document_id=document.id,
+            status="processing",
+            attempts=3,
+            max_attempts=3,
+            locked_until=datetime.now(timezone.utc) - timedelta(minutes=5),
+        )
+        document.status = "processing"
+        db.add(job)
+        db.commit()
+
+        recovered = recover_expired_jobs(db)
+
+        db.refresh(job)
+        db.refresh(document)
+
+        assert recovered == 1
+        assert job.status == "failed"
+        assert job.locked_until is None
+        assert document.status == "failed"
+
+
+def test_recovery_ignores_jobs_with_active_leases(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "activelease@example.com")
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        document = db.get(Document, uuid.UUID(document_id))
+
+        job = ProcessingJob(
+            document_id=document.id,
+            status="processing",
+            attempts=1,
+            max_attempts=3,
+            locked_until=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        document.status = "processing"
+        db.add(job)
+        db.commit()
+
+        recovered = recover_expired_jobs(db)
+
+        db.refresh(job)
+
+        assert recovered == 0
+        assert job.status == "processing"
+
+def test_worker_can_complete_job_successfully(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "complete@example.com")
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        job = ProcessingJob(
+            document_id=uuid.UUID(document_id),
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        )
+        db.add(job)
+        db.commit()
+
+        claimed_job = claim_next_job(db)
+
+        assert claimed_job is not None
+
+        lease = claimed_job.locked_until
+
+        extracted_text = "This is the extracted PDF content."
+
+        complete_job(
+            db,
+            claimed_job.id,
+            lease,
+            extracted_text,
+        )
+
+        db.refresh(claimed_job)
+
+        document = db.get(Document, uuid.UUID(document_id))
+
+        assert claimed_job.status == "completed"
+        assert claimed_job.locked_until is None
+        assert claimed_job.last_error is None
+
+        assert document.status == "ready"
+        assert document.extracted_text == extracted_text
+        assert document.extracted_at is not None
+
+
+def test_worker_cannot_complete_job_with_empty_text(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "emptytext@example.com")
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        job = ProcessingJob(
+            document_id=uuid.UUID(document_id),
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        )
+        db.add(job)
+        db.commit()
+
+        claimed_job = claim_next_job(db)
+
+        assert claimed_job is not None
+
+        with pytest.raises(ValueError, match="Extracted text cannot be empty"):
+            complete_job(
+                db,
+                claimed_job.id,
+                claimed_job.locked_until,
+                "   ",
+            )
+
+        db.refresh(claimed_job)
+
+        assert claimed_job.status == "processing"
+
+
+def test_stale_worker_cannot_complete_reclaimed_job(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "stalelease@example.com")
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        job = ProcessingJob(
+            document_id=uuid.UUID(document_id),
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        )
+        db.add(job)
+        db.commit()
+
+        first_claim = claim_next_job(db)
+
+        assert first_claim is not None
+
+        old_lease = first_claim.locked_until
+
+        # Simulate the first worker's lease expiring.
+        first_claim.locked_until = (
+            datetime.now(timezone.utc) - timedelta(seconds=10)
+        )
+        db.commit()
+
+        # A second worker reclaims the job.
+        second_claim = claim_next_job(db)
+
+        assert second_claim is not None
+        assert second_claim.attempts == 2
+
+        with pytest.raises(RuntimeError, match="Job lease is no longer valid"):
+            complete_job(
+                db,
+                second_claim.id,
+                old_lease,
+                "Stale worker content",
+            )
+
+        db.refresh(second_claim)
+
+        assert second_claim.status == "processing"
+
+
+def test_worker_cannot_complete_document_being_deleted(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "deletingdocument@example.com")
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        job = ProcessingJob(
+            document_id=uuid.UUID(document_id),
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        )
+        db.add(job)
+        db.commit()
+
+        claimed_job = claim_next_job(db)
+
+        assert claimed_job is not None
+
+        lease = claimed_job.locked_until
+
+        document = db.get(Document, uuid.UUID(document_id))
+        document.status = "deleting"
+        db.commit()
+
+        with pytest.raises(
+            RuntimeError,
+            match="Document is no longer available for processing",
+        ):
+            complete_job(
+                db,
+                claimed_job.id,
+                lease,
+                "Some extracted content",
+            )
+
+        db.refresh(claimed_job)
+        db.refresh(document)
+
+        assert claimed_job.status == "processing"
+        assert document.status == "deleting"
+
+def test_failed_job_is_scheduled_for_retry(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "retryjob@example.com")
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        job = ProcessingJob(
+            document_id=uuid.UUID(document_id),
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        )
+        db.add(job)
+        db.commit()
+
+        claimed_job = claim_next_job(db)
+        lease = claimed_job.locked_until
+
+        fail_job(
+            db,
+            claimed_job.id,
+            lease,
+            "Temporary PDF processing error",
+        )
+
+        db.refresh(claimed_job)
+        document = db.get(Document, uuid.UUID(document_id))
+
+        assert claimed_job.status == "queued"
+        assert claimed_job.locked_until is None
+        assert claimed_job.last_error == "Temporary PDF processing error"
+        assert claimed_job.available_at.replace(
+            tzinfo=timezone.utc
+        ) > datetime.now(timezone.utc)
+
+def test_job_fails_after_maximum_attempts(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "maxattempts@example.com")
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        job = ProcessingJob(
+            document_id=uuid.UUID(document_id),
+            status="queued",
+            attempts=2,
+            max_attempts=3,
+        )
+        db.add(job)
+        db.commit()
+
+        claimed_job = claim_next_job(db)
+
+        assert claimed_job.attempts == 3
+
+        fail_job(
+            db,
+            claimed_job.id,
+            claimed_job.locked_until,
+            "PDF processing failed",
+        )
+
+        db.refresh(claimed_job)
+        document = db.get(Document, uuid.UUID(document_id))
+
+        assert claimed_job.status == "failed"
+        assert claimed_job.locked_until is None
+        assert claimed_job.last_error == "PDF processing failed"
+        assert document.status == "failed"
+
+def test_stale_worker_cannot_fail_reclaimed_job(test_environment):
+    client, session_factory = test_environment
+
+    token = register_and_login(client, "stalefailure@example.com")
+    user = client.get(
+        "/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    ).json()
+
+    document_id = create_test_document(session_factory, user["id"])
+
+    with session_factory() as db:
+        job = ProcessingJob(
+            document_id=uuid.UUID(document_id),
+            status="queued",
+            attempts=0,
+            max_attempts=3,
+        )
+        db.add(job)
+        db.commit()
+
+        first_claim = claim_next_job(db)
+        old_lease = first_claim.locked_until
+
+        first_claim.locked_until = (
+            datetime.now(timezone.utc) - timedelta(seconds=10)
+        )
+        db.commit()
+
+        second_claim = claim_next_job(db)
+
+        assert second_claim.attempts == 2
+
+        with pytest.raises(
+            RuntimeError,
+            match="Job lease is no longer valid",
+        ):
+            fail_job(
+                db,
+                second_claim.id,
+                old_lease,
+                "Stale worker error",
+            )
+
+        db.refresh(second_claim)
+
+        assert second_claim.status == "processing"
+        assert second_claim.last_error is None
