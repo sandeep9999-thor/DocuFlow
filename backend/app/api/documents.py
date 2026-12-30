@@ -23,6 +23,7 @@ from app.repositories.document import (
     get_user_document,
     delete_user_document,
     claim_document_for_deletion,
+    mark_document_deletion_failed,
 )
 from app.schemas.document import DocumentResponse
 from app.services.storage import save_pdf, delete_pdf
@@ -134,27 +135,34 @@ def remove_document(
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found.")
 
-    if document.status != "deleting":
-        try:
-            claimed = claim_document_for_deletion(
-                db, document_id, current_user.id
-            )
-        except SQLAlchemyError:
-            db.rollback()
-            raise HTTPException(
-                status_code=500,
-                detail="Could not prepare document deletion.",
-            )
+    try:
+        claimed = claim_document_for_deletion(
+            db, document_id, current_user.id
+        )
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Could not prepare document deletion.",
+        )
 
-        if not claimed:
-            raise HTTPException(
-                status_code=409,
-                detail="Document is already being deleted.",
-            )
+    if not claimed:
+        raise HTTPException(
+            status_code=409,
+            detail="Document is already being deleted.",
+        )
 
     try:
         delete_pdf(document.storage_key)
     except (OSError, ValueError):
+        db.rollback()
+        try:
+            mark_document_deletion_failed(
+                db, document_id, current_user.id
+            )
+        except SQLAlchemyError:
+            db.rollback()
+
         raise HTTPException(
             status_code=500,
             detail="Could not delete the stored PDF. Please retry.",
@@ -164,6 +172,13 @@ def remove_document(
         delete_user_document(db, document)
     except SQLAlchemyError:
         db.rollback()
+        try:
+            mark_document_deletion_failed(
+                db, document_id, current_user.id
+            )
+        except SQLAlchemyError:
+            db.rollback()
+
         raise HTTPException(
             status_code=500,
             detail="The PDF was deleted, but its database record could not be removed. Please retry.",

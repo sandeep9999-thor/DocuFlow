@@ -70,9 +70,29 @@ def claim_document_for_deletion(db, document_id, owner_id):
         .where(
             Document.id == document_id,
             Document.owner_id == owner_id,
-            Document.status != "deleting",
+            Document.status.in_([
+                "uploaded",
+                "processing",
+                "ready",
+                "failed",
+                "deletion_failed",
+            ]),
         )
         .values(status="deleting")
+    )
+    db.commit()
+    return result.rowcount == 1
+
+
+def mark_document_deletion_failed(db, document_id, owner_id):
+    result = db.execute(
+        update(Document)
+        .where(
+            Document.id == document_id,
+            Document.owner_id == owner_id,
+            Document.status == "deleting",
+        )
+        .values(status="deletion_failed")
     )
     db.commit()
     return result.rowcount == 1

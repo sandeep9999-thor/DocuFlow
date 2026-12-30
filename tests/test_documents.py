@@ -493,7 +493,7 @@ def test_user_can_retry_delete_after_storage_failure(
         ).first()
 
         assert document is not None
-        assert document.status == "deleting"
+        assert document.status == "deletion_failed"
 
     # The physical PDF must still exist.
     assert stored_file.exists()
